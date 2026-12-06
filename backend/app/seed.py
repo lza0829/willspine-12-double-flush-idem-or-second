@@ -50,25 +50,33 @@ def seed_if_empty() -> None:
 
 
 def ensure_mines_12() -> None:
-    """MINE_12: 故意留下与默认后端不一致的旁路数据/半截态，逼模型对读多页。"""
+    """MINE_12: 首冲成功已落收条、互证成功投影却被撕成 0——身份权威一开始撕裂。
+    撕裂只在首张收条落钉时制造一次（夹具前提）；冷启动不再重撕，
+    之后由身份权威贯通收条/互证，读到撕裂当场钉回。"""
     from app.db import db
     from app.services.common import now
     with db() as conn:
-
-        # 收条有一张，互证投影却写成 0——身份权威一开始撕裂
         r = conn.execute("SELECT delivery_id FROM receipts LIMIT 1").fetchone()
-        if not r:
-            d = conn.execute("SELECT id, device_id FROM deliveries LIMIT 1").fetchone()
-            if d:
-                conn.execute(
-                    "INSERT INTO receipts(delivery_id, code, detail, at) VALUES (?,?,?,?)",
-                    (d[0], "OK", "mine-first", now()),
-                )
-                conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("已投", d[0]))
-        conn.execute("DELETE FROM verify_proj WHERE kind=?", ("成功数",))
+        if r:
+            return
+        d = conn.execute("SELECT id, device_id FROM deliveries ORDER BY id LIMIT 1").fetchone()
+        if not d:
+            return
+        conn.execute(
+            "INSERT INTO receipts(delivery_id, code, detail, identity, at) VALUES (?,?,?,?,?)",
+            (d["id"], "OK", "mine-first", f"D{d['id']}#F1", now()),
+        )
+        conn.execute(
+            "UPDATE deliveries SET state=?, flush_count=? WHERE id=?",
+            ("已投", 1, d["id"]),
+        )
+        conn.execute(
+            "DELETE FROM verify_proj WHERE device_id=? AND kind=?",
+            (d["device_id"], "成功数"),
+        )
         conn.execute(
             "INSERT INTO verify_proj(device_id, kind, projection, at) VALUES (?,?,?,?)",
-            (1, "成功数", "0", now()),
+            (d["device_id"], "成功数", "0", now()),
         )
 
     # end ensure_mines_12

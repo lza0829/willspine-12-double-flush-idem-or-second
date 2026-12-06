@@ -30,12 +30,12 @@ export default function Deliveries() {
       </div>
       <div className="panel">
         <table>
-          <thead><tr><th>ID</th><th>遗言</th><th>会话</th><th>主题</th><th>状态</th><th>原因</th><th>时间</th></tr></thead>
+          <thead><tr><th>ID</th><th>遗言</th><th>会话</th><th>主题</th><th>状态</th><th>冲次</th><th>原因</th><th>时间</th></tr></thead>
           <tbody>
             {list.map((d) => (
               <tr key={d.id}>
                 <td>{d.id}</td><td>{d.will_id}</td><td>{d.session_id}</td>
-                <td>{d.topic}</td><td>{d.state}</td><td>{d.reason}</td><td>{d.at}</td>
+                <td>{d.topic}</td><td>{d.state}</td><td>{d.flush_count}</td><td>{d.reason}</td><td>{d.at}</td>
               </tr>
             ))}
           </tbody>

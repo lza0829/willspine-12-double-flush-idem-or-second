@@ -6,6 +6,7 @@ export default function Receipts() {
   const [list, setList] = useState([]);
   const load = async () => setList((await api.receipts(did)).列表 || []);
   useEffect(() => { load().catch(console.error); }, [did]);
+  const idCount = new Set(list.map((r) => r.identity).filter(Boolean)).size;
   return (
     <div>
       <h1>收条栏</h1>
@@ -14,14 +15,18 @@ export default function Receipts() {
         <label>端ID<input type="number" value={did} onChange={(e) => setDid(+e.target.value || 1)} /></label>
         <button className="secondary" onClick={load}>刷新</button>
       </div>
+      <div className="kpi">
+        <div className="cell"><div className="n">{idCount}</div><div className="l">成功身份数</div></div>
+        <div className="cell"><div className="n">{list.length}</div><div className="l">收条张数</div></div>
+      </div>
       <div className="panel">
         <table>
-          <thead><tr><th>ID</th><th>投递ID</th><th>码</th><th>明细</th><th>时间</th></tr></thead>
+          <thead><tr><th>ID</th><th>投递ID</th><th>码</th><th>身份键</th><th>明细</th><th>时间</th></tr></thead>
           <tbody>
             {list.map((r) => (
               <tr key={r.id}>
                 <td>{r.id}</td><td>{r.delivery_id}</td><td>{r.code}</td>
-                <td>{r.detail}</td><td>{r.at}</td>
+                <td>{r.identity}</td><td>{r.detail}</td><td>{r.at}</td>
               </tr>
             ))}
           </tbody>

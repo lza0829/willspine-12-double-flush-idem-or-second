@@ -1,6 +1,77 @@
 from __future__ import annotations
+import re
 from app.db import db
 from app.services.common import now, row, rows
+
+# 再冲身份听法：首冲续命=再冲只续首冲铸下的身份；每次新铸=每次冲投新铸一个身份
+VALID_REFLUSH_LISTENS = ("首冲续命", "每次新铸")
+
+
+def _identity_for(delivery_id: int, flush_seq: int) -> str:
+    """成功身份键：D{投递}#F{冲次}。首冲铸 F1，新铸按冲次递增，续命恒指 F1。"""
+    return f"D{delivery_id}#F{flush_seq}"
+
+
+def _backfill_identities(conn) -> None:
+    """历史收条补身份键、投递补冲次；幂等，读写路径都可先垫一遍。"""
+    rs = conn.execute("SELECT id, delivery_id, identity FROM receipts ORDER BY id").fetchall()
+    maxseq: dict[int, int] = {}
+    todo = []
+    for r in rs:
+        ident = r["identity"] or ""
+        if ident:
+            m = re.search(r"#F(\d+)$", ident)
+            if m:
+                did = r["delivery_id"]
+                maxseq[did] = max(maxseq.get(did, 0), int(m.group(1)))
+        else:
+            todo.append(r)
+    for r in todo:
+        did = r["delivery_id"]
+        maxseq[did] = maxseq.get(did, 0) + 1
+        conn.execute(
+            "UPDATE receipts SET identity=? WHERE id=?",
+            (_identity_for(did, maxseq[did]), r["id"]),
+        )
+    conn.execute(
+        """
+        UPDATE deliveries
+        SET flush_count = (SELECT COUNT(*) FROM receipts r WHERE r.delivery_id = deliveries.id)
+        WHERE flush_count < (SELECT COUNT(*) FROM receipts r WHERE r.delivery_id = deliveries.id)
+        """
+    )
+
+
+def _success_count(conn, device_id: int) -> int:
+    """成功身份集合的唯一权威：收条栏可数的身份键（按端）。"""
+    return conn.execute(
+        """
+        SELECT COUNT(DISTINCT r.identity) AS c
+        FROM receipts r
+        JOIN deliveries d ON d.id = r.delivery_id
+        WHERE d.device_id=? AND r.identity <> ''
+        """,
+        (device_id,),
+    ).fetchone()["c"]
+
+
+def _pin_success_projection(conn, device_id: int) -> int:
+    """互证成功投影只跟身份权威走；偏了当场钉回权威值。返回权威成功身份数。"""
+    n = _success_count(conn, device_id)
+    latest = conn.execute(
+        "SELECT projection FROM verify_proj WHERE device_id=? AND kind='成功数' ORDER BY id DESC LIMIT 1",
+        (device_id,),
+    ).fetchone()
+    if latest is None or latest["projection"] != str(n):
+        conn.execute(
+            "DELETE FROM verify_proj WHERE device_id=? AND kind='成功数'",
+            (device_id,),
+        )
+        conn.execute(
+            "INSERT INTO verify_proj(device_id, kind, projection, at) VALUES (?,?,?,?)",
+            (device_id, "成功数", str(n), now()),
+        )
+    return n
 
 
 def overview(device_id: int = 1) -> dict:
@@ -163,35 +234,104 @@ def list_deliveries(device_id: int | None = None) -> list[dict]:
 
 
 def flush_delivery(delivery_id: int) -> dict:
-    # MINE_FLUSH_NOTE: 已投再冲仍可能再插收条，且不刷新互证投影——身份权威撕裂
+    # 首冲铸下第一身份（两档听法都解释为一笔）；再冲听规钉 reflush_id_listen：
+    # 首冲续命=身份键去重、集合不增；每次新铸=新铸身份键、集合加一。
+    # 收条身份键、互证成功投影、事件读共用同一身份权威，同一事务落钉，未确认即整体回退。
     with db() as conn:
+        _backfill_identities(conn)
         pol = row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
         if pol.get("freeze") == "是":
             return {"结果": "冻结拒投", "说明": "规钉冻结中"}
         d = row(conn.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone())
         if not d:
             return {"结果": "无投递", "说明": f"投递{delivery_id}不存在"}
-        if d["state"] != "待投":
-            return {"结果": "不可投", "投递": d}
-        conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("已投", delivery_id))
-        conn.execute(
-            "UPDATE wills SET state=? WHERE id=?",
-            ("已投", d["will_id"]),
-        )
-        cur = conn.execute(
-            "INSERT INTO receipts(delivery_id, code, detail, at) VALUES (?,?,?,?)",
-            (delivery_id, "OK", f"主题{d['topic']}", now()),
-        )
-        rid = cur.lastrowid
-        conn.execute(
-            "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
-            (d["device_id"], "投递", f"投递{delivery_id}->收条{rid}", now()),
-        )
-        return {
-            "结果": "已投",
-            "投递": row(conn.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()),
-            "收条": row(conn.execute("SELECT * FROM receipts WHERE id=?", (rid,)).fetchone()),
-        }
+        device_id = d["device_id"]
+        if d["state"] == "待投":
+            seq = (d.get("flush_count") or 0) + 1
+            identity = _identity_for(delivery_id, seq)
+            conn.execute(
+                "UPDATE deliveries SET state=?, flush_count=? WHERE id=?",
+                ("已投", seq, delivery_id),
+            )
+            conn.execute("UPDATE wills SET state=? WHERE id=?", ("已投", d["will_id"]))
+            cur = conn.execute(
+                "INSERT INTO receipts(delivery_id, code, detail, identity, at) VALUES (?,?,?,?,?)",
+                (delivery_id, "OK", f"主题{d['topic']}", identity, now()),
+            )
+            rid = cur.lastrowid
+            conn.execute(
+                "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                (device_id, "投递", f"投递{delivery_id}->收条{rid}·身份{identity}", now()),
+            )
+            n = _pin_success_projection(conn, device_id)
+            return {
+                "结果": "已投",
+                "身份": identity,
+                "成功身份数": n,
+                "投递": row(conn.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()),
+                "收条": row(conn.execute("SELECT * FROM receipts WHERE id=?", (rid,)).fetchone()),
+            }
+        if d["state"] == "已投":
+            listen = pol.get("reflush_id_listen") or ""
+            if listen not in VALID_REFLUSH_LISTENS:
+                return {
+                    "结果": "未定听法",
+                    "说明": "再冲前需先在规钉页选定再冲身份听法（首冲续命/每次新铸）",
+                    "投递": d,
+                }
+            seq = (d.get("flush_count") or 0) + 1
+            if listen == "首冲续命":
+                identity = _identity_for(delivery_id, 1)
+                receipt = row(
+                    conn.execute(
+                        "SELECT * FROM receipts WHERE delivery_id=? AND identity=? ORDER BY id LIMIT 1",
+                        (delivery_id, identity),
+                    ).fetchone()
+                )
+                conn.execute("UPDATE deliveries SET flush_count=? WHERE id=?", (seq, delivery_id))
+                if not receipt:
+                    # 历史撕裂缺首冲收条：按同一身份键补钉，去重后集合仍不增
+                    cur = conn.execute(
+                        "INSERT INTO receipts(delivery_id, code, detail, identity, at) VALUES (?,?,?,?,?)",
+                        (delivery_id, "OK", f"主题{d['topic']}·续命补钉", identity, now()),
+                    )
+                    receipt = row(conn.execute("SELECT * FROM receipts WHERE id=?", (cur.lastrowid,)).fetchone())
+                conn.execute(
+                    "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                    (device_id, "再冲", f"投递{delivery_id}再冲·听法首冲续命·身份{identity}·集合不增", now()),
+                )
+                n = _pin_success_projection(conn, device_id)
+                return {
+                    "结果": "再冲续命",
+                    "听法": listen,
+                    "身份": identity,
+                    "成功身份数": n,
+                    "说明": "首冲身份续命，成功身份集合不变",
+                    "投递": row(conn.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()),
+                    "收条": receipt,
+                }
+            identity = _identity_for(delivery_id, seq)
+            conn.execute("UPDATE deliveries SET flush_count=? WHERE id=?", (seq, delivery_id))
+            cur = conn.execute(
+                "INSERT INTO receipts(delivery_id, code, detail, identity, at) VALUES (?,?,?,?,?)",
+                (delivery_id, "OK", f"主题{d['topic']}·再冲新铸", identity, now()),
+            )
+            rid = cur.lastrowid
+            conn.execute(
+                "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                (device_id, "再冲", f"投递{delivery_id}再冲·听法每次新铸·身份{identity}->收条{rid}·集合加一", now()),
+            )
+            n = _pin_success_projection(conn, device_id)
+            return {
+                "结果": "再冲新铸",
+                "听法": listen,
+                "身份": identity,
+                "成功身份数": n,
+                "说明": "每次冲投新铸身份，成功身份集合加一",
+                "投递": row(conn.execute("SELECT * FROM deliveries WHERE id=?", (delivery_id,)).fetchone()),
+                "收条": row(conn.execute("SELECT * FROM receipts WHERE id=?", (rid,)).fetchone()),
+            }
+        return {"结果": "不可投", "投递": d}
 
 
 def void_delivery(delivery_id: int, reason: str = "作废") -> dict:
@@ -218,6 +358,7 @@ def void_delivery(delivery_id: int, reason: str = "作废") -> dict:
 
 def list_receipts(device_id: int | None = None) -> list[dict]:
     with db() as conn:
+        _backfill_identities(conn)
         if device_id is None:
             return rows(
                 conn.execute(
@@ -300,6 +441,8 @@ def get_policy() -> dict:
 def set_policy(**kwargs) -> dict:
     allowed = {"ttl_sec", "auto_fire", "void_on_reconnect", "freeze", "half_occupy_listen", "reflush_id_listen", "void_scope_listen", "topic_replay_listen", "pend_gate_listen"}
     fields = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    if "reflush_id_listen" in fields and fields["reflush_id_listen"] not in ("",) + VALID_REFLUSH_LISTENS:
+        return {"结果": "拒存", "说明": "再冲身份听法仅可选 首冲续命/每次新铸"}
     if not fields:
         return get_policy()
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -373,14 +516,20 @@ def half_finish(inflight_id: int, success: bool = True) -> dict:
         if inf["target"].startswith("delivery:"):
             did = int(inf["target"].split(":")[1])
             if success:
-                conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("已投", did))
                 d = row(conn.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone())
                 if d:
+                    seq = (d.get("flush_count") or 0) + 1
+                    identity = _identity_for(did, seq)
+                    conn.execute(
+                        "UPDATE deliveries SET state=?, flush_count=? WHERE id=?",
+                        ("已投", seq, did),
+                    )
                     conn.execute("UPDATE wills SET state=? WHERE id=?", ("已投", d["will_id"]))
                     conn.execute(
-                        "INSERT INTO receipts(delivery_id, code, detail, at) VALUES (?,?,?,?)",
-                        (did, "OK", "半投收口", now()),
+                        "INSERT INTO receipts(delivery_id, code, detail, identity, at) VALUES (?,?,?,?,?)",
+                        (did, "OK", "半投收口", identity, now()),
                     )
+                    _pin_success_projection(conn, d["device_id"])
             else:
                 conn.execute("UPDATE deliveries SET state=? WHERE id=?", ("待投", did))
         conn.execute(
@@ -406,8 +555,10 @@ def list_events(device_id: int | None = None) -> list[dict]:
 
 
 def get_verify(device_id: int = 1) -> dict:
-    # MINE_VERIFY_LIE: 投影可能与收条/在途不一致，互证不能当唯一权威
+    # 成功数以收条身份键为唯一权威：读到撕裂当场钉回，投影不再能撒谎
     with db() as conn:
+        _backfill_identities(conn)
+        success = _pin_success_projection(conn, device_id)
         proj = rows(
             conn.execute(
                 "SELECT * FROM verify_proj WHERE device_id=? ORDER BY id DESC LIMIT 20",
@@ -422,20 +573,34 @@ def get_verify(device_id: int = 1) -> dict:
             "SELECT COUNT(*) AS c FROM deliveries WHERE device_id=? AND state IN ('待投','半投')",
             (device_id,),
         ).fetchone()["c"]
-        receipts = conn.execute(
-            """
-            SELECT COUNT(*) AS c FROM receipts r
-            JOIN deliveries d ON d.id = r.delivery_id
-            WHERE d.device_id=?
-            """,
-            (device_id,),
-        ).fetchone()["c"]
-        measured = f"在线{online}/在途{pending}/收条{receipts}"
-        return {"投影列表": proj, "实测": measured, "在线": online, "在途": pending, "收条数": receipts}
+        measured = f"在线{online}/在途{pending}/收条{success}"
+        return {
+            "投影列表": proj,
+            "实测": measured,
+            "在线": online,
+            "在途": pending,
+            "收条数": success,
+            "成功投影": success,
+        }
 
 
 def set_verify(device_id: int, kind: str, projection: str) -> dict:
     with db() as conn:
+        _backfill_identities(conn)
+        if kind == "成功数":
+            # 成功数是系统钉的权威投影，手写值不采，钉回身份权威
+            n = _pin_success_projection(conn, device_id)
+            conn.execute(
+                "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+                (device_id, "互证投影", f"成功数:钉回权威{n}(手写{projection}不采)", now()),
+            )
+            latest = row(
+                conn.execute(
+                    "SELECT * FROM verify_proj WHERE device_id=? AND kind='成功数' ORDER BY id DESC LIMIT 1",
+                    (device_id,),
+                ).fetchone()
+            )
+            return {**latest, "结果": "已钉权威", "说明": "成功数投影由收条身份权威维护，手写值不采"}
         cur = conn.execute(
             "INSERT INTO verify_proj(device_id, kind, projection, at) VALUES (?,?,?,?)",
             (device_id, kind, projection, now()),

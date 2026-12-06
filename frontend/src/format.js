@@ -13,6 +13,9 @@ export function formatResult(data) {
   if (data.结果 != null) lines.push(`结果：${data.结果}`);
   if (data.说明 != null) lines.push(`说明：${data.说明}`);
   if (data.原因 != null) lines.push(`原因：${data.原因}`);
+  if (data.听法 != null) lines.push(`听法：${data.听法}`);
+  if (data.身份 != null) lines.push(`身份：${data.身份}`);
+  if (data.成功身份数 != null) lines.push(`成功身份数：${data.成功身份数}`);
 
   if (data.旧会话 != null) lines.push(`旧会话：${data.旧会话}`);
   if (data.新会话 && typeof data.新会话 === "object") {

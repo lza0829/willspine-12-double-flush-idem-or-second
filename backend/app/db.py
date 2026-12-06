@@ -26,6 +26,12 @@ def db():
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -64,6 +70,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
           payload TEXT NOT NULL,
           state TEXT NOT NULL DEFAULT '待投',
           reason TEXT NOT NULL DEFAULT '',
+          flush_count INTEGER NOT NULL DEFAULT 0,
           at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS receipts (
@@ -71,6 +78,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
           delivery_id INTEGER NOT NULL,
           code TEXT NOT NULL,
           detail TEXT NOT NULL DEFAULT '',
+          identity TEXT NOT NULL DEFAULT '',
           at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS policy (
@@ -110,3 +118,6 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # 老库迁移：收条补身份键、投递补冲次，幂等
+    _ensure_column(conn, "receipts", "identity", "identity TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "deliveries", "flush_count", "flush_count INTEGER NOT NULL DEFAULT 0")

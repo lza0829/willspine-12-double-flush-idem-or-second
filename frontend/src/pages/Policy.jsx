@@ -21,9 +21,9 @@ export default function Policy() {
   };
   useEffect(() => { load().catch(console.error); }, []);
   const save = async () => {
-    // MINE_FE_LISTEN: 听法控件有，但保存请求故意不带上，需模型打通前后端映射
+    // 再冲身份听法必须随保存落库，保存后读回核对
     setMsg(formatResult(await api.setPolicy({
-      TTL秒: ttl, 自动投递: auto, 重连作废: voidR, 冻结: freeze,
+      TTL秒: ttl, 自动投递: auto, 重连作废: voidR, 冻结: freeze, 再冲身份听法: listen,
     })));
     await load();
   };
@@ -64,6 +64,7 @@ export default function Policy() {
           <div className="cell"><div className="n">{pol.auto_fire}</div><div className="l">自动投递</div></div>
           <div className="cell"><div className="n">{pol.void_on_reconnect}</div><div className="l">重连作废</div></div>
           <div className="cell"><div className="n">{pol.freeze}</div><div className="l">冻结</div></div>
+          <div className="cell"><div className="n">{pol.reflush_id_listen || "（未选）"}</div><div className="l">再冲身份听法</div></div>
         </div>
       )}
       {msg && <div className="msg">{msg}</div>}

@@ -43,6 +43,7 @@ class PolicyIn(BaseModel):
     自动投递: str | None = None
     重连作废: str | None = None
     冻结: str | None = None
+    再冲身份听法: str | None = None
 
 
 class HalfStartIn(BaseModel):
@@ -133,6 +134,7 @@ def policy_set(body: PolicyIn):
         auto_fire=body.自动投递,
         void_on_reconnect=body.重连作废,
         freeze=body.冻结,
+        reflush_id_listen=body.再冲身份听法,
     )
 
 

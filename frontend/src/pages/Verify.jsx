@@ -30,6 +30,7 @@ export default function Verify() {
           <div className="cell"><div className="n">{data.在线}</div><div className="l">在线</div></div>
           <div className="cell"><div className="n">{data.在途}</div><div className="l">在途</div></div>
           <div className="cell"><div className="n">{data.收条数}</div><div className="l">收条数</div></div>
+          <div className="cell"><div className="n">{data.成功投影}</div><div className="l">成功投影</div></div>
           <div className="cell"><div className="n" style={{ fontSize: 16 }}>{data.实测}</div><div className="l">实测串</div></div>
         </div>
       )}
